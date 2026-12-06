@@ -12,7 +12,8 @@ the images are pulled.
 > **Local by default.** The base setup uses demo session tokens and plain HTTP,
 > and it binds to `127.0.0.1`. To run it on the internet, use the AWS
 > deployment in [deploy/aws](deploy/aws/README.md). It exposes only the webhook,
-> over HTTPS on port 8443. Don't reuse this as-is in production. See "Not
+> over HTTPS on port 8443 to the callers you allow, and sends its outbound traffic
+> through a Zscaler Zero Trust Gateway. Don't reuse this as-is in production. See "Not
 > covered here" in the controls doc for what production needs on top.
 
 ## What the agent does

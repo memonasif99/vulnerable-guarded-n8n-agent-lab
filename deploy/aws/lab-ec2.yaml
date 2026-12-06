@@ -1,15 +1,22 @@
 AWSTemplateFormatVersion: "2010-09-09"
 Description: >-
   Secured n8n AI agent lab on one EC2 instance in ap-southeast-1 (Singapore).
-  Always on. Only TCP 8443 (HTTPS, webhook only) is reachable from the internet.
+  Always on. Only TCP 8443 (HTTPS, webhook only) is reachable, and only from
+  AllowedCidr. All other outbound traffic goes through a Zscaler Zero Trust
+  Gateway (Gateway Load Balancer endpoint).
   There is no SSH: admin access is through SSM Session Manager.
 
 Parameters:
   AllowedCidr:
     Type: String
-    Default: 0.0.0.0/0
-    AllowedPattern: ^(\d{1,3}\.){3}\d{1,3}/\d{1,2}$
-    Description: Who may reach port 8443. 0.0.0.0/0 is the whole internet. Narrow it if you can.
+    AllowedPattern: ^(\d{1,3}\.){3}\d{1,3}/([89]|[12]\d|3[0-2])$
+    ConstraintDescription: >-
+      Must be a specific range, /8 to /32, such as 203.0.113.0/24. 0.0.0.0/0 is not allowed,
+      because traffic to this range bypasses the Zero Trust Gateway.
+    Description: >-
+      Who may reach port 8443, for example your office or VPN egress range. Replies to
+      this range, and anything else the instance sends to it, go straight out the internet
+      gateway. Everything else goes through the Zero Trust Gateway.
   InstanceType:
     Type: String
     Default: t3.medium
@@ -23,10 +30,36 @@ Parameters:
     Type: String
     Default: main
     Description: Branch to deploy.
+  ZeroTrustGatewayServiceName:
+    Type: String
+    AllowedPattern: ^com\.amazonaws\.vpce\.ap-southeast-1\.vpce-svc-[0-9a-f]+$
+    ConstraintDescription: Must be a VPC endpoint service name in ap-southeast-1, such as com.amazonaws.vpce.ap-southeast-1.vpce-svc-0123456789abcdef0.
+    Description: >-
+      Endpoint service name of your Zscaler Zero Trust Gateway (Gateway Load Balancer).
+      The lab instance's outbound traffic is routed to an endpoint created from it.
+  AvailabilityZone:
+    Type: String
+    Default: ""
+    AllowedPattern: ^$|^ap-southeast-1[a-c]$
+    Description: >-
+      Zone for the lab and its Zero Trust Gateway endpoint. It must be a zone the
+      Zero Trust Gateway service is offered in. Leave empty for the region's first zone.
+  CreateSsmEndpoints:
+    Type: String
+    Default: "true"
+    AllowedValues: ["true", "false"]
+    Description: >-
+      Create private endpoints for Session Manager (ssm, ssmmessages, ec2messages), so
+      admin access keeps working even if the gateway inspects or blocks that traffic.
+      About USD 30 a month. Set to false if the gateway already allows Session Manager.
   LatestAmiId:
     Type: AWS::SSM::Parameter::Value<AWS::EC2::Image::Id>
     Default: /aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-x86_64
     Description: Amazon Linux 2023, resolved at deploy time.
+
+Conditions:
+  UseFirstZone: !Equals [!Ref AvailabilityZone, ""]
+  WantSsmEndpoints: !Equals [!Ref CreateSsmEndpoints, "true"]
 
 Rules:
   SingaporeOnly:
@@ -59,7 +92,7 @@ Resources:
     Properties:
       VpcId: !Ref Vpc
       CidrBlock: 10.42.1.0/24
-      AvailabilityZone: !Select [0, !GetAZs ""]
+      AvailabilityZone: !If [UseFirstZone, !Select [0, !GetAZs ""], !Ref AvailabilityZone]
       MapPublicIpOnLaunch: false
       Tags: [{ Key: Name, Value: n8n-agent-lab-public }]
 
@@ -69,19 +102,59 @@ Resources:
       VpcId: !Ref Vpc
       Tags: [{ Key: Name, Value: n8n-agent-lab }]
 
-  DefaultRoute:
+  # Split routing. AWS picks a route by destination only, so:
+  #  - AllowedCidr goes to the internet gateway. Chat requests come in through
+  #    the internet gateway to the Elastic IP, and their replies go back the same way.
+  #  - Everything else (0.0.0.0/0) goes to the Zero Trust Gateway endpoint.
+  AllowedCidrRoute:
     Type: AWS::EC2::Route
     DependsOn: GatewayAttachment
     Properties:
       RouteTableId: !Ref RouteTable
-      DestinationCidrBlock: 0.0.0.0/0
+      DestinationCidrBlock: !Ref AllowedCidr
       GatewayId: !Ref InternetGateway
+
+  DefaultRoute:
+    Type: AWS::EC2::Route
+    Properties:
+      RouteTableId: !Ref RouteTable
+      DestinationCidrBlock: 0.0.0.0/0
+      VpcEndpointId: !Ref ZeroTrustGatewayEndpoint
 
   SubnetRouteTable:
     Type: AWS::EC2::SubnetRouteTableAssociation
     Properties:
       SubnetId: !Ref PublicSubnet
       RouteTableId: !Ref RouteTable
+
+  EndpointSubnet:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref Vpc
+      CidrBlock: 10.42.3.0/28
+      AvailabilityZone: !If [UseFirstZone, !Select [0, !GetAZs ""], !Ref AvailabilityZone]
+      MapPublicIpOnLaunch: false
+      Tags: [{ Key: Name, Value: n8n-agent-lab-ztg-endpoint }]
+
+  EndpointRouteTable:
+    Type: AWS::EC2::RouteTable
+    Properties:
+      VpcId: !Ref Vpc
+      Tags: [{ Key: Name, Value: n8n-agent-lab-ztg-endpoint }]
+
+  EndpointSubnetRouteTable:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId: !Ref EndpointSubnet
+      RouteTableId: !Ref EndpointRouteTable
+
+  ZeroTrustGatewayEndpoint:
+    Type: AWS::EC2::VPCEndpoint
+    Properties:
+      VpcEndpointType: GatewayLoadBalancer
+      ServiceName: !Ref ZeroTrustGatewayServiceName
+      VpcId: !Ref Vpc
+      SubnetIds: [!Ref EndpointSubnet]
 
   LabSecurityGroup:
     Type: AWS::EC2::SecurityGroup
@@ -95,7 +168,8 @@ Resources:
           CidrIp: !Ref AllowedCidr
           Description: Lab webhook over HTTPS
       SecurityGroupEgress:
-        # Outbound is needed for OS updates, Docker images and git.
+        # Outbound is needed for OS updates, Docker images and git. It goes
+        # through the Zero Trust Gateway (see DefaultRoute).
         - IpProtocol: tcp
           FromPort: 443
           ToPort: 443
@@ -107,6 +181,53 @@ Resources:
           CidrIp: 0.0.0.0/0
           Description: HTTP out for package mirrors
       Tags: [{ Key: Name, Value: n8n-agent-lab }]
+
+  SsmEndpointSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Condition: WantSsmEndpoints
+    Properties:
+      GroupDescription: n8n agent lab - Session Manager endpoints
+      VpcId: !Ref Vpc
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: 443
+          ToPort: 443
+          SourceSecurityGroupId: !Ref LabSecurityGroup
+          Description: HTTPS from the lab instance
+      Tags: [{ Key: Name, Value: n8n-agent-lab-ssm }]
+
+  SsmEndpoint:
+    Type: AWS::EC2::VPCEndpoint
+    Condition: WantSsmEndpoints
+    Properties:
+      VpcEndpointType: Interface
+      ServiceName: !Sub com.amazonaws.${AWS::Region}.ssm
+      VpcId: !Ref Vpc
+      SubnetIds: [!Ref PublicSubnet]
+      SecurityGroupIds: [!Ref SsmEndpointSecurityGroup]
+      PrivateDnsEnabled: true
+
+  SsmMessagesEndpoint:
+    Type: AWS::EC2::VPCEndpoint
+    Condition: WantSsmEndpoints
+    Properties:
+      VpcEndpointType: Interface
+      ServiceName: !Sub com.amazonaws.${AWS::Region}.ssmmessages
+      VpcId: !Ref Vpc
+      SubnetIds: [!Ref PublicSubnet]
+      SecurityGroupIds: [!Ref SsmEndpointSecurityGroup]
+      PrivateDnsEnabled: true
+
+  Ec2MessagesEndpoint:
+    Type: AWS::EC2::VPCEndpoint
+    Condition: WantSsmEndpoints
+    Properties:
+      VpcEndpointType: Interface
+      ServiceName: !Sub com.amazonaws.${AWS::Region}.ec2messages
+      VpcId: !Ref Vpc
+      SubnetIds: [!Ref PublicSubnet]
+      SecurityGroupIds: [!Ref SsmEndpointSecurityGroup]
+      PrivateDnsEnabled: true
 
   InstanceRole:
     Type: AWS::IAM::Role
@@ -150,7 +271,7 @@ Resources:
 
   LabInstance:
     Type: AWS::EC2::Instance
-    DependsOn: DefaultRoute
+    DependsOn: [DefaultRoute, AllowedCidrRoute]
     Properties:
       ImageId: !Ref LatestAmiId
       InstanceType: !Ref InstanceType
@@ -185,6 +306,9 @@ Outputs:
   WebhookUrl:
     Description: Public webhook (self-signed certificate)
     Value: !Sub https://${ElasticIp.PublicIp}:8443/webhook/support-agent
+  ZeroTrustGatewayEndpointId:
+    Description: Gateway Load Balancer endpoint that carries the instance's outbound traffic
+    Value: !Ref ZeroTrustGatewayEndpoint
   InstanceId:
     Value: !Ref LabInstance
   ShellCommand:

@@ -149,4 +149,6 @@ into execution logs.
   the lab has no fine-tuning and no retrieval store. They become relevant if you add RAG.
 - **Production concerns**: HTTPS, a real identity provider instead of demo
   session tokens, an external secret manager, an egress allowlist if you use a
-  hosted model API, and alerting on the audit log.
+  hosted model API, and alerting on the audit log. The AWS deployment sends all
+  of the instance's outbound traffic through a Zscaler Zero Trust Gateway, which
+  is the natural place to enforce that allowlist.
