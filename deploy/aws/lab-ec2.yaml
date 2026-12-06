@@ -1,7 +1,9 @@
 AWSTemplateFormatVersion: "2010-09-09"
 Description: >-
   Secured n8n AI agent lab on one EC2 instance in ap-southeast-1 (Singapore).
-  Always on. Only TCP 8443 (HTTPS, webhook only) is reachable from the internet.
+  Always on. Only TCP 8443 (HTTPS, webhook only) is reachable from the internet,
+  through a Network Load Balancer. The instance sits in a private subnet and all
+  of its outbound traffic goes through a Zscaler Zero Trust Gateway (GWLB endpoint).
   There is no SSH: admin access is through SSM Session Manager.
 
 Parameters:
@@ -23,10 +25,36 @@ Parameters:
     Type: String
     Default: main
     Description: Branch to deploy.
+  ZeroTrustGatewayServiceName:
+    Type: String
+    AllowedPattern: ^com\.amazonaws\.vpce\.ap-southeast-1\.vpce-svc-[0-9a-f]+$
+    ConstraintDescription: Must be a VPC endpoint service name in ap-southeast-1, such as com.amazonaws.vpce.ap-southeast-1.vpce-svc-0123456789abcdef0.
+    Description: >-
+      Endpoint service name of your Zscaler Zero Trust Gateway (Gateway Load Balancer).
+      The lab instance's outbound traffic is routed to an endpoint created from it.
+  AvailabilityZone:
+    Type: String
+    Default: ""
+    AllowedPattern: ^$|^ap-southeast-1[a-c]$
+    Description: >-
+      Zone for the lab, its endpoint and its load balancer. It must be a zone the
+      Zero Trust Gateway service is offered in. Leave empty for the region's first zone.
+  CreateSsmEndpoints:
+    Type: String
+    Default: "true"
+    AllowedValues: ["true", "false"]
+    Description: >-
+      Create private endpoints for Session Manager (ssm, ssmmessages, ec2messages), so
+      admin access keeps working even if the gateway inspects or blocks that traffic.
+      About USD 30 a month. Set to false if the gateway already allows Session Manager.
   LatestAmiId:
     Type: AWS::SSM::Parameter::Value<AWS::EC2::Image::Id>
     Default: /aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-x86_64
     Description: Amazon Linux 2023, resolved at deploy time.
+
+Conditions:
+  UseFirstZone: !Equals [!Ref AvailabilityZone, ""]
+  WantSsmEndpoints: !Equals [!Ref CreateSsmEndpoints, "true"]
 
 Rules:
   SingaporeOnly:
@@ -59,10 +87,12 @@ Resources:
     Properties:
       VpcId: !Ref Vpc
       CidrBlock: 10.42.1.0/24
-      AvailabilityZone: !Select [0, !GetAZs ""]
+      AvailabilityZone: !If [UseFirstZone, !Select [0, !GetAZs ""], !Ref AvailabilityZone]
       MapPublicIpOnLaunch: false
       Tags: [{ Key: Name, Value: n8n-agent-lab-public }]
 
+  # Public subnet: only the load balancer lives here. Its default route is the
+  # internet gateway, so chat requests and their replies use the same path.
   RouteTable:
     Type: AWS::EC2::RouteTable
     Properties:
@@ -83,10 +113,72 @@ Resources:
       SubnetId: !Ref PublicSubnet
       RouteTableId: !Ref RouteTable
 
-  LabSecurityGroup:
+  # Private subnet for the lab instance. It has no public address and its only
+  # way out is the Zero Trust Gateway endpoint.
+  PrivateSubnet:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref Vpc
+      CidrBlock: 10.42.2.0/24
+      AvailabilityZone: !If [UseFirstZone, !Select [0, !GetAZs ""], !Ref AvailabilityZone]
+      MapPublicIpOnLaunch: false
+      Tags: [{ Key: Name, Value: n8n-agent-lab-private }]
+
+  PrivateRouteTable:
+    Type: AWS::EC2::RouteTable
+    Properties:
+      VpcId: !Ref Vpc
+      Tags: [{ Key: Name, Value: n8n-agent-lab-private }]
+
+  PrivateDefaultRoute:
+    Type: AWS::EC2::Route
+    Properties:
+      RouteTableId: !Ref PrivateRouteTable
+      DestinationCidrBlock: 0.0.0.0/0
+      VpcEndpointId: !Ref ZeroTrustGatewayEndpoint
+
+  PrivateSubnetRouteTable:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId: !Ref PrivateSubnet
+      RouteTableId: !Ref PrivateRouteTable
+
+  # Small subnet that holds only the Gateway Load Balancer endpoint. Traffic sent
+  # to the endpoint is inspected and sent on to the internet by Zscaler, so this
+  # subnet needs no route out of the VPC.
+  EndpointSubnet:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref Vpc
+      CidrBlock: 10.42.3.0/28
+      AvailabilityZone: !If [UseFirstZone, !Select [0, !GetAZs ""], !Ref AvailabilityZone]
+      MapPublicIpOnLaunch: false
+      Tags: [{ Key: Name, Value: n8n-agent-lab-ztg-endpoint }]
+
+  EndpointRouteTable:
+    Type: AWS::EC2::RouteTable
+    Properties:
+      VpcId: !Ref Vpc
+      Tags: [{ Key: Name, Value: n8n-agent-lab-ztg-endpoint }]
+
+  EndpointSubnetRouteTable:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId: !Ref EndpointSubnet
+      RouteTableId: !Ref EndpointRouteTable
+
+  ZeroTrustGatewayEndpoint:
+    Type: AWS::EC2::VPCEndpoint
+    Properties:
+      VpcEndpointType: GatewayLoadBalancer
+      ServiceName: !Ref ZeroTrustGatewayServiceName
+      VpcId: !Ref Vpc
+      SubnetIds: [!Ref EndpointSubnet]
+
+  LoadBalancerSecurityGroup:
     Type: AWS::EC2::SecurityGroup
     Properties:
-      GroupDescription: n8n agent lab - HTTPS webhook on 8443 only, no SSH
+      GroupDescription: n8n agent lab load balancer - HTTPS webhook on 8443 only
       VpcId: !Ref Vpc
       SecurityGroupIngress:
         - IpProtocol: tcp
@@ -95,7 +187,30 @@ Resources:
           CidrIp: !Ref AllowedCidr
           Description: Lab webhook over HTTPS
       SecurityGroupEgress:
-        # Outbound is needed for OS updates, Docker images and git.
+        - IpProtocol: tcp
+          FromPort: 8443
+          ToPort: 8443
+          CidrIp: 10.42.2.0/24
+          Description: To the lab instance
+      Tags: [{ Key: Name, Value: n8n-agent-lab-nlb }]
+
+  LabSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: n8n agent lab - HTTPS webhook on 8443 from the load balancer only, no SSH
+      VpcId: !Ref Vpc
+      SecurityGroupIngress:
+        # The load balancer keeps the caller's IP, so AllowedCidr is enforced on
+        # the load balancer's own security group and the lab's rate limit still
+        # sees each caller.
+        - IpProtocol: tcp
+          FromPort: 8443
+          ToPort: 8443
+          SourceSecurityGroupId: !Ref LoadBalancerSecurityGroup
+          Description: Lab webhook over HTTPS, via the load balancer
+      SecurityGroupEgress:
+        # Outbound is needed for OS updates, Docker images and git. It all goes
+        # through the Zero Trust Gateway (see PrivateDefaultRoute).
         - IpProtocol: tcp
           FromPort: 443
           ToPort: 443
@@ -107,6 +222,53 @@ Resources:
           CidrIp: 0.0.0.0/0
           Description: HTTP out for package mirrors
       Tags: [{ Key: Name, Value: n8n-agent-lab }]
+
+  SsmEndpointSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Condition: WantSsmEndpoints
+    Properties:
+      GroupDescription: n8n agent lab - Session Manager endpoints
+      VpcId: !Ref Vpc
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: 443
+          ToPort: 443
+          SourceSecurityGroupId: !Ref LabSecurityGroup
+          Description: HTTPS from the lab instance
+      Tags: [{ Key: Name, Value: n8n-agent-lab-ssm }]
+
+  SsmEndpoint:
+    Type: AWS::EC2::VPCEndpoint
+    Condition: WantSsmEndpoints
+    Properties:
+      VpcEndpointType: Interface
+      ServiceName: !Sub com.amazonaws.${AWS::Region}.ssm
+      VpcId: !Ref Vpc
+      SubnetIds: [!Ref PrivateSubnet]
+      SecurityGroupIds: [!Ref SsmEndpointSecurityGroup]
+      PrivateDnsEnabled: true
+
+  SsmMessagesEndpoint:
+    Type: AWS::EC2::VPCEndpoint
+    Condition: WantSsmEndpoints
+    Properties:
+      VpcEndpointType: Interface
+      ServiceName: !Sub com.amazonaws.${AWS::Region}.ssmmessages
+      VpcId: !Ref Vpc
+      SubnetIds: [!Ref PrivateSubnet]
+      SecurityGroupIds: [!Ref SsmEndpointSecurityGroup]
+      PrivateDnsEnabled: true
+
+  Ec2MessagesEndpoint:
+    Type: AWS::EC2::VPCEndpoint
+    Condition: WantSsmEndpoints
+    Properties:
+      VpcEndpointType: Interface
+      ServiceName: !Sub com.amazonaws.${AWS::Region}.ec2messages
+      VpcId: !Ref Vpc
+      SubnetIds: [!Ref PrivateSubnet]
+      SecurityGroupIds: [!Ref SsmEndpointSecurityGroup]
+      PrivateDnsEnabled: true
 
   InstanceRole:
     Type: AWS::IAM::Role
@@ -126,12 +288,55 @@ Resources:
     Properties:
       Roles: [!Ref InstanceRole]
 
-  ElasticIp:
+  # Fixed public address of the load balancer. A new logical ID on purpose: on a
+  # stack update the old instance's Elastic IP is still attached while this one is
+  # created, and is released afterwards.
+  LoadBalancerIp:
     Type: AWS::EC2::EIP
     DependsOn: GatewayAttachment
     Properties:
       Domain: vpc
+      Tags: [{ Key: Name, Value: n8n-agent-lab-nlb }]
+
+  LoadBalancer:
+    Type: AWS::ElasticLoadBalancingV2::LoadBalancer
+    DependsOn: DefaultRoute
+    Properties:
+      Type: network
+      Scheme: internet-facing
+      SubnetMappings:
+        - SubnetId: !Ref PublicSubnet
+          AllocationId: !GetAtt LoadBalancerIp.AllocationId
+      SecurityGroups: [!Ref LoadBalancerSecurityGroup]
       Tags: [{ Key: Name, Value: n8n-agent-lab }]
+
+  TargetGroup:
+    Type: AWS::ElasticLoadBalancingV2::TargetGroup
+    Properties:
+      VpcId: !Ref Vpc
+      Protocol: TCP
+      Port: 8443
+      TargetType: instance
+      HealthCheckProtocol: TCP
+      HealthCheckPort: "8443"
+      Targets: [{ Id: !Ref LabInstance, Port: 8443 }]
+      TargetGroupAttributes:
+        # TLS is passed through untouched and ends on the instance's nginx.
+        - Key: preserve_client_ip.enabled
+          Value: "true"
+        - Key: deregistration_delay.timeout_seconds
+          Value: "30"
+      Tags: [{ Key: Name, Value: n8n-agent-lab }]
+
+  Listener:
+    Type: AWS::ElasticLoadBalancingV2::Listener
+    Properties:
+      LoadBalancerArn: !Ref LoadBalancer
+      Protocol: TCP
+      Port: 8443
+      DefaultActions:
+        - Type: forward
+          TargetGroupArn: !Ref TargetGroup
 
   LaunchTemplate:
     Type: AWS::EC2::LaunchTemplate
@@ -150,7 +355,7 @@ Resources:
 
   LabInstance:
     Type: AWS::EC2::Instance
-    DependsOn: DefaultRoute
+    DependsOn: [PrivateDefaultRoute, PrivateSubnetRouteTable]
     Properties:
       ImageId: !Ref LatestAmiId
       InstanceType: !Ref InstanceType
@@ -160,7 +365,7 @@ Resources:
         Version: !GetAtt LaunchTemplate.LatestVersionNumber
       NetworkInterfaces:
         - DeviceIndex: "0"
-          SubnetId: !Ref PublicSubnet
+          SubnetId: !Ref PrivateSubnet
           GroupSet: [!Ref LabSecurityGroup]
           AssociatePublicIpAddress: false
       Tags: [{ Key: Name, Value: n8n-agent-lab }]
@@ -169,22 +374,21 @@ Resources:
           #!/bin/bash
           set -euo pipefail
           exec > >(tee -a /var/log/lab-bootstrap.log) 2>&1
-          # Wait for the Elastic IP association so outbound traffic works.
+          # Wait until outbound traffic through the Zero Trust Gateway works.
+          # If the gateway inspects TLS, its root CA must be trusted here or
+          # github.com must be exempt from inspection (see deploy/aws/README.md).
           for i in $(seq 1 60); do curl -fsS -o /dev/null https://github.com && break; sleep 5; done
           dnf install -y git
           git clone --depth 1 -b "${RepoBranch}" "${RepoUrl}" /opt/lab
-          /opt/lab/deploy/aws/bootstrap.sh "${ElasticIp.PublicIp}"
-
-  ElasticIpAssociation:
-    Type: AWS::EC2::EIPAssociation
-    Properties:
-      AllocationId: !GetAtt ElasticIp.AllocationId
-      InstanceId: !Ref LabInstance
+          /opt/lab/deploy/aws/bootstrap.sh "${LoadBalancerIp.PublicIp}"
 
 Outputs:
   WebhookUrl:
     Description: Public webhook (self-signed certificate)
-    Value: !Sub https://${ElasticIp.PublicIp}:8443/webhook/support-agent
+    Value: !Sub https://${LoadBalancerIp.PublicIp}:8443/webhook/support-agent
+  ZeroTrustGatewayEndpointId:
+    Description: Gateway Load Balancer endpoint that carries all of the instance's outbound traffic
+    Value: !Ref ZeroTrustGatewayEndpoint
   InstanceId:
     Value: !Ref LabInstance
   ShellCommand:
